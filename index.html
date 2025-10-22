@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>MediaPipe Hand Landmarker – CPU/GPU Toggle</title>
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover"
+    />
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+          sans-serif;
+      }
+      body {
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        min-height: 100vh;
+        background: #111;
+        color: #eee;
+      }
+      header,
+      footer {
+        padding: 1rem 1.5rem;
+        background: rgba(0, 0, 0, 0.6);
+      }
+      main {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 1rem;
+        padding: 1rem;
+      }
+      .video-wrapper {
+        position: relative;
+        width: min(90vw, 640px);
+        aspect-ratio: 4 / 3;
+      }
+      video,
+      canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        border-radius: 12px;
+        object-fit: cover;
+      }
+      video {
+        transform: scaleX(-1);
+      }
+      canvas {
+        pointer-events: none;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+        justify-content: center;
+      }
+      button,
+      select {
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        background: rgba(255, 255, 255, 0.08);
+        color: inherit;
+        padding: 0.6rem 1rem;
+        border-radius: 999px;
+        font-size: 1rem;
+        cursor: pointer;
+      }
+      button:hover,
+      select:hover {
+        background: rgba(255, 255, 255, 0.15);
+      }
+      .status {
+        min-height: 1.5rem;
+      }
+      .metrics {
+        font-family: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Monaco,
+          Consolas, "Liberation Mono", "Courier New", monospace;
+        font-size: 0.95rem;
+      }
+      .camera-info {
+        max-width: min(90vw, 640px);
+        padding: 0.75rem 1rem;
+        border-radius: 12px;
+        background: rgba(255, 255, 255, 0.04);
+        font-size: 0.9rem;
+        line-height: 1.4;
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+      .camera-info strong {
+        display: inline-block;
+        margin-right: 0.5rem;
+      }
+      .camera-info-controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+      }
+      a {
+        color: #8ab4ff;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>MediaPipe Hand Landmarker – CPU / GPU test</h1>
+      <p>
+        Toggle between CPU (WASM) and GPU (WebGL) delegates to compare latency.
+        WebGPU is not yet exposed by the Tasks API; the GPU option uses the
+        current WebGL delegate.
+      </p>
+    </header>
+    <main>
+      <div class="video-wrapper">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <div class="controls">
+        <label for="delegate-select">Delegate:</label>
+        <select id="delegate-select">
+          <option value="CPU" selected>CPU (WASM)</option>
+          <option value="GPU">GPU (WebGL)</option>
+        </select>
+        <button id="reload-btn">Reload Delegate</button>
+        <button id="pause-btn">Pause</button>
+        <label for="resolution-select">Resolution:</label>
+        <select id="resolution-select">
+          <option value="320x240">320x240</option>
+          <option value="640x480" selected>640x480</option>
+          <option value="960x720">960x720</option>
+          <option value="1280x720">1280x720</option>
+        </select>
+        <label for="fps-select">FPS cap:</label>
+        <select id="fps-select">
+          <option value="60">60</option>
+          <option value="30" selected>30</option>
+          <option value="24">24</option>
+          <option value="15">15</option>
+          <option value="10">10</option>
+        </select>
+        <label for="hands-select">Max hands:</label>
+        <select id="hands-select">
+          <option value="1">1</option>
+          <option value="2" selected>2</option>
+          <option value="4">4</option>
+        </select>
+        <label for="stride-select">Process every:</label>
+        <select id="stride-select">
+          <option value="1" selected>1 frame</option>
+          <option value="2">2 frames</option>
+          <option value="3">3 frames</option>
+          <option value="4">4 frames</option>
+        </select>
+      </div>
+      <div class="status" id="status">Loading hand landmarker…</div>
+      <div class="metrics" id="metrics"></div>
+      <div class="camera-info" id="camera-info">
+        <div>
+          <strong>Camera:</strong>
+          <span id="camera-capabilities">Detecting capabilities…</span>
+        </div>
+        <div class="camera-info-controls">
+          <button id="torch-btn" disabled>Toggle Torch</button>
+        </div>
+      </div>
+    </main>
+    <footer>
+      Based on
+      <a
+        href="https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker/web_js"
+        target="_blank"
+        rel="noreferrer"
+        >MediaPipe Tasks Hand Landmarker</a
+      >.
+    </footer>
+
+    <script type="module">
+      import {
+        FilesetResolver,
+        HandLandmarker,
+        DrawingUtils,
+      } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3";
+
+      const MODEL_ASSET_PATH =
+        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task";
+
+      const videoEl = document.getElementById("video");
+      const canvasEl = document.getElementById("overlay");
+      const canvasCtx = canvasEl.getContext("2d");
+      const delegateSelect = document.getElementById("delegate-select");
+      const reloadBtn = document.getElementById("reload-btn");
+      const pauseBtn = document.getElementById("pause-btn");
+      const resolutionSelect = document.getElementById("resolution-select");
+      const fpsSelect = document.getElementById("fps-select");
+      const handsSelect = document.getElementById("hands-select");
+      const strideSelect = document.getElementById("stride-select");
+      const statusEl = document.getElementById("status");
+      const metricsEl = document.getElementById("metrics");
+      const cameraInfoEl = document.getElementById("camera-capabilities");
+      const torchBtn = document.getElementById("torch-btn");
+
+      let visionResolver;
+      let handLandmarker;
+      let drawingUtils;
+      let currentStream;
+      let videoTrack;
+      let running = false;
+      let animationFrameId = null;
+      let lastDelegate = "CPU";
+      let targetResolution =
+        parseResolution(resolutionSelect.value) || { width: 640, height: 480 };
+      let targetFps = Number(fpsSelect.value) || 30;
+      let maxHands = Number(handsSelect.value) || 2;
+      let processingStride = Number(strideSelect.value) || 1;
+      let frameCounter = 0;
+      let lastFpsSample = performance.now();
+      let frames = 0;
+      let torchEnabled = false;
+      let imageCapture;
+      let photoCapabilitiesSummary = "";
+
+      resolutionSelect.value = resolutionToValue(targetResolution);
+      fpsSelect.value = String(targetFps);
+      handsSelect.value = String(maxHands);
+      strideSelect.value = String(processingStride);
+
+      function parseResolution(value) {
+        if (typeof value !== "string") return null;
+        const [widthStr, heightStr] = value.split("x");
+        const width = Number(widthStr);
+        const height = Number(heightStr);
+        if (
+          !Number.isFinite(width) ||
+          !Number.isFinite(height) ||
+          width <= 0 ||
+          height <= 0
+        ) {
+          return null;
+        }
+        return { width, height };
+      }
+
+      function resolutionToValue({ width, height }) {
+        return `${width}x${height}`;
+      }
+
+      function formatNumber(value) {
+        if (!Number.isFinite(value)) return String(value);
+        const abs = Math.abs(value);
+        if (abs >= 1000) return value.toFixed(0);
+        if (abs >= 100) return value.toFixed(1);
+        if (abs >= 10) return value.toFixed(1);
+        if (abs >= 1) return value.toFixed(2);
+        if (abs >= 0.1) return value.toFixed(3);
+        return value.toFixed(4);
+      }
+
+      function describeRange(range, unit = "") {
+        if (!range) return null;
+        const min = Number(range.min);
+        const max = Number(range.max);
+        if (!Number.isFinite(min) || !Number.isFinite(max)) return null;
+        const step = Number(range.step);
+        const unitSuffix = unit ? ` ${unit}` : "";
+        const stepText =
+          Number.isFinite(step) && step > 0
+            ? ` (step ${formatNumber(step)}${unitSuffix})`
+            : "";
+        return `${formatNumber(min)}${unitSuffix} – ${formatNumber(
+          max
+        )}${unitSuffix}${stepText}`;
+      }
+
+      function listToString(value) {
+        if (Array.isArray(value)) {
+          return value.join(", ");
+        }
+        if (value === undefined || value === null) {
+          return "";
+        }
+        return String(value);
+      }
+
+      function getTrackCapabilities() {
+        if (!videoTrack || typeof videoTrack.getCapabilities !== "function") {
+          return null;
+        }
+        try {
+          return videoTrack.getCapabilities();
+        } catch (err) {
+          console.warn("Capability query failed:", err);
+          return null;
+        }
+      }
+
+      function getTrackSettings() {
+        if (!videoTrack || typeof videoTrack.getSettings !== "function") {
+          return null;
+        }
+        try {
+          return videoTrack.getSettings();
+        } catch (err) {
+          console.warn("Settings query failed:", err);
+          return null;
+        }
+      }
+
+      function updateTorchUI() {
+        if (!torchBtn) return;
+        const caps = getTrackCapabilities();
+        const available = Boolean(caps && caps.torch);
+        if (!available) {
+          torchBtn.disabled = true;
+          torchBtn.textContent = "Torch unavailable";
+          return;
+        }
+        torchBtn.disabled = false;
+        torchBtn.textContent = torchEnabled ? "Disable Torch" : "Enable Torch";
+      }
+
+      function updateCameraInfo() {
+        if (!cameraInfoEl) return;
+        if (!videoTrack) {
+          cameraInfoEl.textContent = "Waiting for active camera stream…";
+          updateTorchUI();
+          return;
+        }
+        const caps = getTrackCapabilities();
+        if (!caps) {
+          cameraInfoEl.textContent =
+            "Camera capability API not supported by this browser.";
+          updateTorchUI();
+          return;
+        }
+        const settings = getTrackSettings() || {};
+        const details = [];
+
+        if (caps.exposureMode) {
+          details.push(`Exposure modes: ${listToString(caps.exposureMode)}`);
+        } else if (settings.exposureMode) {
+          details.push(`Exposure mode: ${settings.exposureMode}`);
+        }
+
+        if (caps.exposureTime) {
+          const range = describeRange(caps.exposureTime, "s");
+          if (range) {
+            let label = `Exposure time range: ${range}`;
+            if (Number.isFinite(settings.exposureTime)) {
+              label += ` (current ${formatNumber(settings.exposureTime)} s)`;
+            }
+            details.push(label);
+          }
+        } else if (Number.isFinite(settings.exposureTime)) {
+          details.push(
+            `Exposure time: ${formatNumber(settings.exposureTime)} s`
+          );
+        }
+
+        if (caps.exposureCompensation) {
+          const range = describeRange(caps.exposureCompensation);
+          if (range) {
+            let label = `Exposure compensation: ${range}`;
+            if (Number.isFinite(settings.exposureCompensation)) {
+              label += ` (current ${formatNumber(
+                settings.exposureCompensation
+              )})`;
+            }
+            details.push(label);
+          }
+        }
+
+        if (caps.frameRate) {
+          const range = describeRange(caps.frameRate, "fps");
+          if (range) {
+            let label = `Camera FPS range: ${range}`;
+            if (Number.isFinite(settings.frameRate)) {
+              label += ` (current ${formatNumber(settings.frameRate)} fps)`;
+            }
+            details.push(label);
+          }
+        }
+
+        if ("torch" in caps) {
+          details.push(`Torch support: ${caps.torch ? "yes" : "no"}`);
+        }
+
+        if (photoCapabilitiesSummary) {
+          details.push(photoCapabilitiesSummary);
+        }
+
+        cameraInfoEl.textContent = details.length
+          ? details.join(" • ")
+          : "No exposure-related capabilities reported by this device.";
+        updateTorchUI();
+      }
+
+      async function setTorch(enabled) {
+        if (!videoTrack || typeof videoTrack.applyConstraints !== "function") {
+          throw new Error("Torch control not supported on this device.");
+        }
+        await videoTrack.applyConstraints({ advanced: [{ torch: enabled }] });
+        torchEnabled = enabled;
+        updateTorchUI();
+        updateCameraInfo();
+      }
+
+      async function refreshPhotoCapabilities() {
+        if (!imageCapture || typeof imageCapture.getPhotoCapabilities !== "function") {
+          photoCapabilitiesSummary = "";
+          updateCameraInfo();
+          return;
+        }
+        try {
+          const photoCaps = await imageCapture.getPhotoCapabilities();
+          const parts = [];
+          if (photoCaps.exposureMode) {
+            parts.push(
+              `photo exposure modes: ${listToString(photoCaps.exposureMode)}`
+            );
+          }
+          if (photoCaps.exposureTime) {
+            const range = describeRange(photoCaps.exposureTime, "s");
+            if (range) {
+              parts.push(`photo exposure time: ${range}`);
+            }
+          }
+          if (photoCaps.exposureCompensation) {
+            const range = describeRange(photoCaps.exposureCompensation);
+            if (range) {
+              parts.push(`photo exposure compensation: ${range}`);
+            }
+          }
+          photoCapabilitiesSummary = parts.length
+            ? `Photo capabilities: ${parts.join(" • ")}`
+            : "";
+        } catch (err) {
+          console.warn("Photo capabilities query failed:", err);
+          photoCapabilitiesSummary = "";
+        }
+        updateCameraInfo();
+      }
+
+      function updateStatus(message) {
+        statusEl.textContent = message;
+      }
+
+      function updateMetrics(latencyMs) {
+        frames++;
+        const now = performance.now();
+        if (now - lastFpsSample >= 1000) {
+          const fps = ((frames * 1000) / (now - lastFpsSample)).toFixed(1);
+          const resolutionText =
+            videoEl.videoWidth && videoEl.videoHeight
+              ? `${videoEl.videoWidth}x${videoEl.videoHeight}`
+              : resolutionToValue(targetResolution);
+          metricsEl.textContent = `Resolution: ${resolutionText} | FPS: ${fps} | Latency: ${latencyMs.toFixed(
+            1
+          )} ms`;
+          frames = 0;
+          lastFpsSample = now;
+        }
+      }
+
+      function stopCurrentStream() {
+        if (currentStream) {
+          currentStream.getTracks().forEach((track) => track.stop());
+          currentStream = undefined;
+        }
+        videoTrack = undefined;
+        torchEnabled = false;
+        imageCapture = undefined;
+        photoCapabilitiesSummary = "";
+        updateCameraInfo();
+        if (videoEl.srcObject) {
+          videoEl.srcObject = null;
+        }
+      }
+
+      async function setupCamera() {
+        stopCurrentStream();
+        const videoConstraints = {
+          facingMode: "user",
+          width: { ideal: targetResolution.width },
+          height: { ideal: targetResolution.height },
+        };
+        if (Number.isFinite(targetFps) && targetFps > 0) {
+          videoConstraints.frameRate = { ideal: targetFps };
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: videoConstraints,
+        });
+        currentStream = stream;
+        videoTrack = currentStream.getVideoTracks()[0];
+        torchEnabled = false;
+        frameCounter = 0;
+        photoCapabilitiesSummary = "";
+        imageCapture = undefined;
+        if (videoTrack && "ImageCapture" in window) {
+          try {
+            imageCapture = new ImageCapture(videoTrack);
+            refreshPhotoCapabilities();
+          } catch (err) {
+            console.warn("ImageCapture initialization failed:", err);
+            imageCapture = undefined;
+          }
+        }
+        updateCameraInfo();
+        videoEl.srcObject = stream;
+        await new Promise((resolve) => {
+          if (videoEl.readyState >= 2) {
+            resolve();
+            return;
+          }
+          const handler = () => {
+            videoEl.removeEventListener("loadedmetadata", handler);
+            resolve();
+          };
+          videoEl.addEventListener("loadedmetadata", handler, { once: true });
+        });
+        try {
+          await videoEl.play();
+        } catch (err) {
+          console.warn("Autoplay prevented, continuing with muted video.", err);
+        }
+        canvasEl.width = videoEl.videoWidth || targetResolution.width;
+        canvasEl.height = videoEl.videoHeight || targetResolution.height;
+        frames = 0;
+        lastFpsSample = performance.now();
+      }
+
+      async function initHandLandmarker(delegate) {
+        updateStatus(`Loading hand landmarker (${delegate})…`);
+        if (!visionResolver) {
+          visionResolver = await FilesetResolver.forVisionTasks(
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+          );
+        }
+
+        if (handLandmarker) {
+          await handLandmarker.close();
+          handLandmarker = undefined;
+        }
+
+        handLandmarker = await HandLandmarker.createFromOptions(
+          visionResolver,
+          {
+            baseOptions: {
+              modelAssetPath: MODEL_ASSET_PATH,
+              delegate,
+            },
+            runningMode: "VIDEO",
+            numHands: maxHands,
+          }
+        );
+        drawingUtils = new DrawingUtils(canvasCtx);
+        lastDelegate = delegate;
+        updateStatus(`Ready (${delegate}).`);
+      }
+
+      function stopLoop() {
+        if (!running && animationFrameId === null) return;
+        running = false;
+        if (animationFrameId !== null) {
+          cancelAnimationFrame(animationFrameId);
+          animationFrameId = null;
+        }
+        pauseBtn.textContent = "Resume";
+      }
+
+      function startLoop() {
+        if (running || !handLandmarker) return;
+        running = true;
+        pauseBtn.textContent = "Pause";
+        if (animationFrameId === null) {
+          animationFrameId = requestAnimationFrame(predictFrame);
+        }
+      }
+
+      async function restartCamera() {
+        const wasRunning = running;
+        if (wasRunning) stopLoop();
+        try {
+          await setupCamera();
+          if (wasRunning) startLoop();
+        } catch (err) {
+          if (wasRunning) {
+            running = false;
+          }
+          throw err;
+        }
+      }
+
+      async function restartLandmarker(delegate = lastDelegate) {
+        const wasRunning = running;
+        if (wasRunning) stopLoop();
+        try {
+          await initHandLandmarker(delegate);
+          if (wasRunning) startLoop();
+        } catch (err) {
+          if (wasRunning) {
+            running = false;
+          }
+          throw err;
+        }
+      }
+
+      function predictFrame() {
+        if (!running || !handLandmarker) {
+          animationFrameId = null;
+          return;
+        }
+        if (videoEl.readyState < 2) {
+          animationFrameId = requestAnimationFrame(predictFrame);
+          return;
+        }
+        const shouldProcess = frameCounter % processingStride === 0;
+        frameCounter = (frameCounter + 1) % Number.MAX_SAFE_INTEGER;
+        if (!shouldProcess) {
+          animationFrameId = requestAnimationFrame(predictFrame);
+          return;
+        }
+        const start = performance.now();
+        const results = handLandmarker.detectForVideo(
+          videoEl,
+          performance.now()
+        );
+        canvasCtx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+        if (results && results.landmarks) {
+          for (const landmarker of results.landmarks) {
+            drawingUtils.drawConnectors(
+              landmarker,
+              HandLandmarker.HAND_CONNECTIONS,
+              {
+                color: "#00f7ff",
+                lineWidth: 2,
+              }
+            );
+            drawingUtils.drawLandmarks(landmarker, {
+              color: "#ffb300",
+              radius: 3,
+            });
+          }
+        }
+        const latency = performance.now() - start;
+        updateMetrics(latency);
+        if (running) {
+          animationFrameId = requestAnimationFrame(predictFrame);
+        } else {
+          animationFrameId = null;
+        }
+      }
+
+      reloadBtn.addEventListener("click", async () => {
+        try {
+          await restartLandmarker(delegateSelect.value);
+        } catch (err) {
+          console.error(err);
+          updateStatus(`Landmarker error: ${err.message || err}`);
+        }
+      });
+
+      pauseBtn.addEventListener("click", () => {
+        if (running) {
+          stopLoop();
+        } else {
+          startLoop();
+        }
+      });
+
+      resolutionSelect.addEventListener("change", async () => {
+        const parsed = parseResolution(resolutionSelect.value);
+        if (!parsed) {
+          resolutionSelect.value = resolutionToValue(targetResolution);
+          return;
+        }
+        const previous = targetResolution;
+        targetResolution = parsed;
+        try {
+          await restartCamera();
+        } catch (err) {
+          console.error(err);
+          targetResolution = previous;
+          resolutionSelect.value = resolutionToValue(previous);
+          updateStatus(`Camera error: ${err.message || err}`);
+        }
+      });
+
+      fpsSelect.addEventListener("change", async () => {
+        const parsed = Number(fpsSelect.value);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          fpsSelect.value = String(targetFps);
+          return;
+        }
+        const previous = targetFps;
+        targetFps = parsed;
+        try {
+          await restartCamera();
+        } catch (err) {
+          console.error(err);
+          targetFps = previous;
+          fpsSelect.value = String(previous);
+          updateStatus(`Camera error: ${err.message || err}`);
+        }
+      });
+
+      handsSelect.addEventListener("change", async () => {
+        const parsed = Number(handsSelect.value);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          handsSelect.value = String(maxHands);
+          return;
+        }
+        const previous = maxHands;
+        maxHands = parsed;
+        try {
+          await restartLandmarker(lastDelegate);
+        } catch (err) {
+          console.error(err);
+          maxHands = previous;
+          handsSelect.value = String(previous);
+          updateStatus(`Landmarker error: ${err.message || err}`);
+        }
+      });
+
+      strideSelect.addEventListener("change", () => {
+        const parsed = Number(strideSelect.value);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          strideSelect.value = String(processingStride);
+          return;
+        }
+        processingStride = Math.max(1, Math.floor(parsed));
+        frameCounter = 0;
+        frames = 0;
+      });
+
+      if (torchBtn) {
+        torchBtn.addEventListener("click", async () => {
+          if (torchBtn.disabled) return;
+          const next = !torchEnabled;
+          try {
+            await setTorch(next);
+            updateStatus(`Torch ${next ? "enabled" : "disabled"}.`);
+          } catch (err) {
+            console.error(err);
+            updateStatus(`Torch error: ${err.message || err}`);
+          }
+        });
+      }
+
+      window.addEventListener("unload", async () => {
+        stopLoop();
+        if (handLandmarker) {
+          await handLandmarker.close();
+        }
+        stopCurrentStream();
+      });
+
+      (async () => {
+        try {
+          await setupCamera();
+          await initHandLandmarker(lastDelegate);
+          startLoop();
+        } catch (err) {
+          console.error(err);
+          updateStatus(`Error: ${err.message || err}`);
+        }
+      })();
+    </script>
+  </body>
+</html>
